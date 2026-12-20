@@ -18,6 +18,20 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 | fuse | sshfs suite: 8M read and 16M write md5, 300-file metadata, rename/symlink/chmod/truncate, 4 parallel readers, mmap, remount, rmmod | all pass |
 | md4 md5 hmac arc4 ecb cmac + cifs | SMB 3.0 mount of a Samba share: 16M read/write md5, 200 small files, rename, parallel readers, umount, rmmod | all pass |
 | ff-memless, led_class, xpad, joydev | wired Xbox 360 pad: input events, ring LED, strong/weak rumble, 200-update rumble stress, jstest | all pass |
+| uartsniff | eBay Bolt: passive logger on ttyS1 (`/dev/avr` serial-crypto MCU) during a phone home; 937 records, decoded with mini-kernel `tools/uartb_decode.py` | OK (2026-12-20) |
+| ptrace (`ptrace_on`) | eBay Bolt: strace TRACEME + SEIZE attach/detach, gdb attach, `starti`, sw breakpoint, `stepi` | OK (2026-12-20) |
+
+### Probe modules (ported from mini-kernel)
+
+- **`mod/uartsniff`**: wraps one 8250 port's `serial_in`/`serial_out` (default `line=1`). Bolt kallsyms
+  has **text symbols only** (no `serial8250_reg`), so the port comes from the exported
+  `serial8250_get_port()`. It refuses to hook unless both pointers are known 8250 accessors, as a
+  layout check. Read `/proc/uartsniff` (16-byte raw records); `echo clear >` resets it.
+- **`mod/ptrace`**: TiVo's `sys_ptrace` is `mvn r0,#0; bx lr`. The module carries the stock 3.14
+  sys_ptrace, ptrace_attach/traceme/check_attach and the freeze helpers, and patches
+  `sys_call_table[26]`. It finds `tasklist_lock` (data, not in kallsyms) by decoding `kill_pgrp`'s
+  movw/movt + `bl _raw_read_lock` (`0xc0616040`), and BUILD_BUG_ONs the `task_struct`
+  ptraced/ptrace_entry offsets (0x1f0/0x1f8, from the device's `exit_ptrace`). rmmod restores the stub.
 
 cifs sometimes logs `CIFS VFS: SMB response too long (65616 bytes)` against a modern Samba. The
 earlier gcc 4.9.2 builds do the same, and data is unaffected.
