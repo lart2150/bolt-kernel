@@ -8,7 +8,8 @@
  *   echo "ibstat"                 > /proc/tscap   InputBand_GetStatus 0..12 twice, 1 s apart (read-only)
  *   echo "pbget <pb>"             > /proc/tscap   dump ParserBandSettings (read-only)
  *   echo "pat <ib> [pb]"          > /proc/tscap   PID 0 section filter on private band (default 23), <=1.5 s
- *   echo "ts <ib> <bytes> [pb]"   > /proc/tscap   all-pass recpump capture -> /proc/tscap_ts (max 8 MB, <=10 s)
+ *   echo "ts <ib> <bytes> [pb]"   > /proc/tscap   all-pass recpump capture -> /proc/tscap_ts (max 16 MB, <=10 s)
+ *   echo "tsp <ib> <secs> <pid>.." > /proc/tscap   PID-filtered recpump (<=8 pids, <=120 s, band 15) -> /proc/tscap_ts
  *   cat /proc/tscap                                result text
  */
 #include <linux/module.h>
@@ -31,7 +32,7 @@ module_param_array(fa, ulong, &nfa, 0444);
 
 #define ANY_ID 0xfefefefe
 #define PB_SZ 80
-#define MAXTS (8 << 20)
+#define MAXTS (16 << 20)
 
 typedef int (*f_ret_p1)(unsigned, void *);		/* IB_STAT, PB_SET, PB_APIDX */
 typedef void (*f_v_p1)(unsigned, void *);		/* PB_GET */
@@ -288,6 +289,63 @@ out:
 	pb_restore(pb, save);
 }
 
+/* PID-filtered recpump capture: up to 8 explicit PIDs (no allPass) for <= secs, into tsbuf (MAXTS) */
+#define MAXPIDS 8
+static void do_tsp(unsigned ib, unsigned secs, const unsigned *pids, int npid, unsigned pb)
+{
+	static u8 save[256], pcs[256], ros[256], ads[256];
+	void *pc[MAXPIDS] = { NULL }, *r = NULL;
+	unsigned long end;
+	int rc, i, started = 0, added = 0;
+	if (secs > 120) secs = 120;
+	if (!tsbuf) tsbuf = vmalloc(MAXTS);
+	if (!tsbuf) { rp("vmalloc failed\n"); return; }
+	tslen = 0;
+	if (pb_setup(pb, ib, 0, save)) return;
+	for (i = 0; i < npid; i++) {
+		memset(pcs, 0, sizeof(pcs)); FN(f_v_ptr, PC_DEF)(pcs);
+		pc[i] = FN(f_pcopen, PC_OPEN)(pb, pids[i], pcs);
+		rp("PidChannel_Open(pb%u, 0x%x) = %p\n", pb, pids[i], pc[i]);
+		if (!pc[i]) goto out;
+	}
+	memset(ros, 0, sizeof(ros)); FN(f_v_ptr, RP_DEFOPEN)(ros);
+	r = FN(f_rpopen, RP_OPEN)(ANY_ID, ros);
+	rp("Recpump_Open(ANY) = %p\n", r);
+	if (!r) goto out;
+	for (i = 0; i < npid; i++) {
+		memset(ads, 0, sizeof(ads)); FN(f_v_ptr, RP_DEFADD)(ads);
+		rc = FN(f_rpadd, RP_ADD)(r, pc[i], ads);
+		if (rc) { rp("Recpump_AddPidChannel(0x%x) rc=%d\n", pids[i], rc); goto rem_r; }
+		added++;
+	}
+	rc = FN(f_h, RP_START)(r);
+	rp("Recpump_Start rc=%d (%d pids)\n", rc, added);
+	if (rc) goto rem_r;
+	started = 1;
+	end = jiffies + msecs_to_jiffies(secs * 1000);
+	while (tslen < MAXTS && time_before(jiffies, end)) {
+		int k;
+		for (k = 0; k < 2 && tslen < MAXTS; k++) {
+			const void *buf = NULL; size_t sz = 0, n;
+			rc = FN(f_getbuf, RP_GETBUF)(r, &buf, &sz);
+			if (rc || !sz || !buf) break;
+			n = min(sz, (size_t)MAXTS - tslen);
+			memcpy(tsbuf + tslen, buf, n);
+			tslen += n;
+			FN(f_readc, RP_READC)(r, sz);
+		}
+		msleep(20);
+	}
+	if (started) FN(f_v_ptr, RP_STOP)(r);
+rem_r:
+	FN(f_v_ptr, RP_REMALL)(r);
+	FN(f_v_ptr, RP_CLOSE)(r);
+out:
+	for (i = 0; i < npid; i++) if (pc[i]) FN(f_v_ptr, PC_CLOSE)(pc[i]);
+	pb_restore(pb, save);
+	if (tslen) ts_stats(); else rp("no data captured\n");
+}
+
 static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
 {
 	char buf[96], cmd[16];
@@ -299,7 +357,7 @@ static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, lof
 	n = sscanf(buf, "%15s %u %u %u", cmd, &a, &b, &c);
 	if (n < 1) return -EINVAL;
 	if ((!strcmp(cmd, "pbget") && (n < 2 || a > 23)) ||
-	    ((!strcmp(cmd, "pat") || !strcmp(cmd, "ts") || !strcmp(cmd, "sect")) && (n < 2 || a > 12)) ||
+	    ((!strcmp(cmd, "pat") || !strcmp(cmd, "ts") || !strcmp(cmd, "sect") || !strcmp(cmd, "tsp")) && (n < 2 || a > 12)) ||
 	    (!strcmp(cmd, "sect") && n >= 3 && b > 0x1fff)) {
 		mutex_lock(&tc_mutex); reslen = 0;
 		rp("rejected: pb must be 0..23, ib 0..12, pid 0..0x1fff\n");
@@ -313,7 +371,13 @@ static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, lof
 	else if (!strcmp(cmd, "pat") && n >= 2) do_pat(a, n >= 3 ? b : 15);
 	else if (!strcmp(cmd, "ts") && n >= 3) do_ts(a, b, n >= 4 ? c : 15);
 	else if (!strcmp(cmd, "sect") && n >= 4) { unsigned d = 15; sscanf(buf, "%*s %*u %*u %*u %u", &d); do_sect(a, b, c, d); }
-	else rp("usage: ibstat | pbget <pb> | pat <ib> [pb] | ts <ib> <bytes> [pb] | sect <ib> <pid> <secs> [pb]\n");
+	else if (!strcmp(cmd, "tsp") && n >= 4) {
+		unsigned p[MAXPIDS]; int np = 0, off = 0; char *s = buf;
+		sscanf(s, "%*s %*u %*u%n", &off); s += off;
+		while (np < MAXPIDS && sscanf(s, " %i%n", &p[np], &off) == 1) { s += off; if (p[np] > 0x1fff) { np = -1; break; } np++; }
+		if (np > 0) do_tsp(a, b, p, np, 15); else rp("tsp: need 1..8 pids, each <= 0x1fff\n");
+	}
+	else rp("usage: ibstat | pbget <pb> | pat <ib> [pb] | ts <ib> <bytes> [pb] | sect <ib> <pid> <secs> [pb] | tsp <ib> <secs> <pid>...\n");
 	mutex_unlock(&tc_mutex);
 	return len;
 }
