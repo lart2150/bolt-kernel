@@ -20,6 +20,12 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 | ff-memless, led_class, xpad, joydev | wired Xbox 360 pad: input events, ring LED, strong/weak rumble, 200-update rumble stress, jstest | all pass |
 | uartsniff | eBay Bolt: passive logger on ttyS1 (`/dev/avr` serial-crypto MCU) during a phone home; 937 records, decoded with mini-kernel `tools/uartb_decode.py` | OK (2026-12-20) |
 | ptrace (`ptrace_on`) | eBay Bolt: strace TRACEME + SEIZE attach/detach, gdb attach, `starti`, sw breakpoint, `stepi` | OK (2026-12-20) |
+| peek | eBay + main Bolt: read GPIO, BSC, SUN_TOP fuse-mirror blocks | OK. **Reading an unimplemented word panics the box** (0xf040a20c did) |
+| gpiowatch | eBay + main Bolt: mapped all 4 front LEDs, IR, Ethernet link, find button, AVR reset, tuner TS lines | OK |
+| ledblink, ledprobe | eBay Bolt: drove green/yellow/white/red LEDs (aon0 bits 11/13/15/16), verified by eye | OK (first modules that write HW) |
+| bsc | eBay + main Bolt: BSC bases from bcmdriver's coreOffset table; scans of A–D; `e!` reads of the MN88436 measurement registers | OK |
+| bscsniff (+ `tools/bscsniff_decode.py`) | main Bolt (VOX, antenna): passive tuner-bus logging; `busy=1` caught 1898/1920 transfers and decoded the MxL603 frequency | OK |
+| dbgauth | eBay + main Bolt: ARM debug ID/auth (cp14/cp15 reads); DBGAUTHSTATUS=0xaa on both | OK |
 
 ### Probe modules (ported from mini-kernel)
 
@@ -32,6 +38,17 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
   `sys_call_table[26]`. It finds `tasklist_lock` (data, not in kallsyms) by decoding `kill_pgrp`'s
   movw/movt + `bl _raw_read_lock` (`0xc0616040`), and BUILD_BUG_ONs the `task_struct`
   ptraced/ptrace_entry offsets (0x1f0/0x1f8, from the device's `exit_ptrace`). rmmod restores the stub.
+- **`mod/peek`**: `/proc/peek` read-only phys register reader, 0xf0000000–0xf1ffffff. Read only blocks proven to exist
+  (DT `reg`, `/proc/iomem`, or offsets bcmdriver accesses). One unimplemented word = imprecise abort = panic + reboot.
+- **`mod/gpiowatch`**: 10 ms sampler of the 7 GPIO banks (DATA/IODIR), logs edges. Bank table from bcmdriver (Magnum order;
+  TiVo's own numbering uses address order, see tivo-image `bolt/gpio-map.md`). `ignore=1,106` silences free-running pins.
+- **`mod/ledblink`**, **`mod/ledprobe`**: read-modify-write of aon0 DATA bits only (LEDs: 11 green, 13 yellow, 15 white, 16 red).
+  ledprobe allows only {9,15,16} and refuses non-outputs; that check caught a misread IODIR once.
+- **`mod/bsc`**: read-only I2C scanner for BSC A–E (`f040a300` + {0, 0xcf80, 0xd000, 0x100, 0x200}). Bus E = Nexus tuner bus,
+  refused unless `e!`.
+- **`mod/bscsniff`**: passive logger of every transfer on a Nexus-owned BSC channel. **Use `busy=1`** (no sleep, CPU1, ≤10 s):
+  sleep mode misses ~98% of transfers. Timing uses ktime, because the device HZ ≠ our CONFIG_HZ=1000 (never `secs*HZ`).
+- **`mod/dbgauth`**: prints DBGDIDR/DBGAUTHSTATUS via cp14/cp15 MRC (read-only).
 
 cifs sometimes logs `CIFS VFS: SMB response too long (65616 bytes)` against a modern Samba. The
 earlier gcc 4.9.2 builds do the same, and data is unaffected.
