@@ -23,7 +23,7 @@
  *   echo "oobuntune force"               > /proc/qamtune   AVOID: TiVo's MxL241 Untune clears chip enable reg 0x01
  *                                                        and nothing re-sets it -> frozen status until reboot
  *   echo "oobreg <reg>"                  > /proc/qamtune   read an MxL241 register (NEXUS_Frontend_ReadRegister)
- *   echo "oobwreg <reg> <val>"           > /proc/qamtune   write one (reg 0x01 / 0x14 only, see below)
+ *   echo "oobwreg <reg> <val>"           > /proc/qamtune   write one (allowlist 0x01/0x14/0x0d/0x64/0x65/0x80f2)
  *   echo "oobpower"                      > /proc/qamtune   RF input power at the current OOB tune: write 0x14=1 (latch),
  *                                                        raw = (0x19&7)<<8 | 0x18&0xff, dBm = raw/8 - 120 (MxLWare RF_RX_PWR)
  *
@@ -191,8 +191,15 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 			}
 		} else if (!strcmp(cmd, "oobwreg") && a_wrreg) {
 			unsigned r = 0, v = 0;
-			/* only the two documented writes: 0x01 (TOP master enable, as Open does) and 0x14 (power-read latch) */
-			if (sscanf(buf, "%*s %i %i", &r, &v) == 2 && (r == 0x01 || r == 0x14) && v <= 1) {
+			/* allowlist: 0x01 (TOP master enable, as Open does) and 0x14 (power-read latch), 0/1 only;
+			 * output-mode experiments: 0x0D (MPEG-out mode, OOB tune leaves 0xC0), 0x64/0x65 (Broadcom pad cfg,
+			 * open writes C4/07), 8-bit; 0x80F2 (TS out polarity/format, reset 0x8000), 16-bit.
+			 * All restored by a reboot; 0x0D b1 is also cleared by every OOB tune. */
+			int ok = sscanf(buf, "%*s %i %i", &r, &v) == 2 &&
+				 (((r == 0x01 || r == 0x14) && v <= 1) ||
+				  ((r == 0x0d || r == 0x64 || r == 0x65) && v <= 0xff) ||
+				  (r == 0x80f2 && v <= 0xffff));
+			if (ok) {
 				rc = ((wrreg_t)a_wrreg)(oobfe, r, v);
 				scnprintf(result, sizeof(result), "oobwreg 0x%04x <- 0x%04x rc=%d\n", r, v, rc);
 			}
@@ -212,7 +219,7 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 			((untune_t)a_untune)(oobfe);
 			scnprintf(result, sizeof(result), "oob untuned\n"); rc = 0;
 		} else {
-			scnprintf(result, sizeof(result), "oob: usage oob <5e6..1002e6 Hz> [772000|1024000|1544000] [inv] | oobstatus | oobpower | oobreg <r> | oobwreg <0x01|0x14> <0|1> | oobuntune force (freezes OOB until reboot)\n");
+			scnprintf(result, sizeof(result), "oob: usage oob <5e6..1002e6 Hz> [772000|1024000|1544000] [inv] | oobstatus | oobpower | oobreg <r> | oobwreg <0x01|0x14 0/1, 0x0d|0x64|0x65 8b, 0x80f2 16b> | oobuntune force (freezes OOB until reboot)\n");
 		}
 		mutex_unlock(&qt_mutex);
 		return rc == -EINVAL ? -EINVAL : len;
