@@ -10,4 +10,6 @@ for s in $S; do
   L="$L${L:+,}$a"
 done
 echo "fa=$L"
-insmod "${1:-/root/tscap.ko}" fa=$L
+# usage: tscap.sh [tscap.ko] [module params, e.g. bufmb=200 for a 40 s full-rate capture]
+KO=${1:-/root/tscap.ko}; [ $# -gt 0 ] && shift
+insmod "$KO" fa=$L "$@"
