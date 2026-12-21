@@ -17,6 +17,21 @@
  *   echo "tune <i> <freq_hz> [256|64]"  > /proc/qamtune
  *   echo "status <i>"                    > /proc/qamtune
  *   echo "untune <i>"                    > /proc/qamtune
+ *   echo "oob <freq_hz> [symrate] [inv]" > /proc/qamtune   tune the MxL241 OOB demod (frontend 0); symrate
+ *                                                        772000 / 1024000 (default, SCTE 55-1) / 1544000
+ *   echo "oobstatus"                     > /proc/qamtune
+ *   echo "oobuntune force"               > /proc/qamtune   AVOID: TiVo's MxL241 Untune clears chip enable reg 0x01
+ *                                                        and nothing re-sets it -> frozen status until reboot
+ *   echo "oobreg <reg>"                  > /proc/qamtune   read an MxL241 register (NEXUS_Frontend_ReadRegister)
+ *   echo "oobwreg <reg> <val>"           > /proc/qamtune   write one (reg 0x01 / 0x14 only, see below)
+ *   echo "oobpower"                      > /proc/qamtune   RF input power at the current OOB tune: write 0x14=1 (latch),
+ *                                                        raw = (0x19&7)<<8 | 0x18&0xff, dBm = raw/8 - 120 (MxLWare RF_RX_PWR)
+ *
+ * OOB layouts (bcmdriver.ko, 2026-12-21): NEXUS_FrontendOutOfBandSettings 52 B: +0 mode (default 3, ignored by the
+ *   MxL241 driver), +4 frequency (Hz), +8 spectrum (0 eAuto = DEFAULT and the MxL241 ASSERTS on it -> forced oops ->
+ *   panic; 1 non-inverted, 2 inverted), +12 symbolRate (only 772000/1024000/1544000 accepted, default 0 -> error 2).
+ *   NEXUS_FrontendOutOfBandStatus: +0..51 settings copy, +77 lock (u8), +80 demod value. Frontend slots: +240
+ *   tuneOutOfBand, +244 getOutOfBandStatus; the MxL241 tune impl is identified by its +240 slot.
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -33,6 +48,14 @@ module_param(a_tuneqam, ulong, 0444);	/* NEXUS_Frontend_TuneQam thunk */
 module_param(a_qamstatus, ulong, 0444);	/* NEXUS_Frontend_GetQamStatus thunk */
 module_param(a_untune, ulong, 0444);	/* NEXUS_Frontend_Untune thunk */
 module_param(a_mxltune, ulong, 0444);	/* MxL603 frontend tuneQam impl (identifies our frontends) */
+static unsigned long a_defoob, a_tuneoob, a_oobstatus, a_mxl241tune;	/* optional: OOB support */
+module_param(a_defoob, ulong, 0444);	/* NEXUS_Frontend_GetDefaultOutOfBandSettings thunk */
+module_param(a_tuneoob, ulong, 0444);	/* NEXUS_Frontend_TuneOutOfBand thunk */
+module_param(a_oobstatus, ulong, 0444);	/* NEXUS_Frontend_GetOutOfBandStatus thunk */
+module_param(a_mxl241tune, ulong, 0444);	/* MxL241 tuneOutOfBand impl (identifies the OOB frontend) */
+static unsigned long a_rdreg, a_wrreg;	/* optional: NEXUS_Frontend_ReadRegister / WriteRegister thunks */
+module_param(a_rdreg, ulong, 0444);
+module_param(a_wrreg, ulong, 0444);
 
 #define CFG_SZ 700
 #define QSET_SZ 124
@@ -44,9 +67,15 @@ typedef void (*defqam_t)(void *s);
 typedef int (*tuneqam_t)(void *fe, const void *s);
 typedef int (*qamstatus_t)(void *fe, void *st);
 typedef void (*untune_t)(void *fe);
+typedef void (*defoob_t)(void *s);
+typedef int (*tuneoob_t)(void *fe, const void *s);
+typedef int (*oobstatus_t)(void *fe, void *st);
+typedef int (*rdreg_t)(void *fe, unsigned reg, u32 *val);
+typedef int (*wrreg_t)(void *fe, unsigned reg, u32 val);
 
 static struct { void *fe; int cfgoff; u8 tuner, demod; } fes[MAXFE];
 static int nfe;
+static void *oobfe;	/* MxL241 OOB frontend, or NULL */
 static DEFINE_MUTEX(qt_mutex);
 static char result[1024];
 
@@ -75,6 +104,13 @@ static void find_frontends(void)
 		}
 		nfe++;
 	}
+	oobfe = NULL;
+	if (a_mxl241tune)
+		for (i = 0; i < CFG_SZ / 4; i++) {
+			u32 p = cfg[i], slot;
+			if (p < PAGE_OFFSET || (p & 3)) continue;
+			if (!rd32(p + 240, &slot) && slot == a_mxl241tune) { oobfe = (void *)p; break; }
+		}
 	kfree(cfg);
 }
 
@@ -96,6 +132,23 @@ static int do_status(int i)
 	return 0;
 }
 
+static int do_oobstatus(void)
+{
+	u8 *st = kzalloc(512, GFP_KERNEL);
+	u32 *w;
+	int rc, n, i;
+	if (!st) return -ENOMEM;
+	rc = ((oobstatus_t)a_oobstatus)(oobfe, st);
+	w = (u32 *)st;
+	n = scnprintf(result, sizeof(result), "oobstatus rc=%d lock=%u freq=%u symrate=%u val80=%u\nraw52..127:",
+		rc, st[77], w[1], w[3], w[20]);
+	for (i = 52; i < 128 && n < sizeof(result) - 10; i += 4)
+		n += scnprintf(result + n, sizeof(result) - n, " %08x", w[i / 4]);
+	scnprintf(result + n, sizeof(result) - n, "\n");
+	kfree(st);
+	return 0;
+}
+
 static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
 {
 	char buf[96], cmd[16];
@@ -105,9 +158,65 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 	if (copy_from_user(buf, ubuf, len)) return -EFAULT;
 	buf[len] = 0;
 	n = sscanf(buf, "%15s %u %u %u", cmd, &idx, &freq, &q);
+	if (n < 1) return -EINVAL;	/* empty write: cmd is unset, never dispatch on a stale stack value */
 	mutex_lock(&qt_mutex);
 	find_frontends();	/* handles may change if tivoapp re-inits Nexus frontends */
 	mutex_unlock(&qt_mutex);
+	if (!strncmp(cmd, "oob", 3)) {
+		int rc = -EINVAL;
+		unsigned f = 0, sr = 1024000;
+		mutex_lock(&qt_mutex);
+		if (!a_defoob || !a_tuneoob || !a_oobstatus || !a_mxl241tune || !oobfe) {
+			scnprintf(result, sizeof(result), "oob: not available (load with OOB addresses; frontend %s)\n", oobfe ? "found" : "not found");
+		} else if (!strcmp(cmd, "oob") && sscanf(buf, "%*s %u %u", &f, &sr) >= 1 && f >= 5000000 && f <= 1002000000 &&
+			   (sr == 772000 || sr == 1024000 || sr == 1544000)) {
+			u32 *os = kzalloc(256, GFP_KERNEL);
+			if (os) {
+				((defoob_t)a_defoob)(os);
+				os[1] = f;		/* +4 frequency Hz */
+				os[2] = strstr(buf, " inv") ? 2 : 1;	/* +8 spectrum: 1 non-inverted, 2 inverted. NEVER 0
+								 * (eAuto): the MxL241 driver asserts on it and BKNI_Fail
+								 * oopses -> kernel panic (eBay Bolt, 2026-12-21 14:49) */
+				os[3] = sr;		/* +12 symbolRate */
+				rc = ((tuneoob_t)a_tuneoob)(oobfe, os);
+				scnprintf(result, sizeof(result), "oob tune %u Hz %u sym/s spectrum=%s rc=%d\n", f, sr,
+					  os[2] == 2 ? "inverted" : "non-inverted", rc);
+				kfree(os);
+			}
+		} else if (!strcmp(cmd, "oobreg") && a_rdreg) {
+			unsigned r = 0; u32 v = 0;
+			if (sscanf(buf, "%*s %i", &r) == 1 && r <= 0xffff) {
+				rc = ((rdreg_t)a_rdreg)(oobfe, r, &v);
+				scnprintf(result, sizeof(result), "oobreg 0x%04x = 0x%04x rc=%d\n", r, v, rc);
+			}
+		} else if (!strcmp(cmd, "oobwreg") && a_wrreg) {
+			unsigned r = 0, v = 0;
+			/* only the two documented writes: 0x01 (TOP master enable, as Open does) and 0x14 (power-read latch) */
+			if (sscanf(buf, "%*s %i %i", &r, &v) == 2 && (r == 0x01 || r == 0x14) && v <= 1) {
+				rc = ((wrreg_t)a_wrreg)(oobfe, r, v);
+				scnprintf(result, sizeof(result), "oobwreg 0x%04x <- 0x%04x rc=%d\n", r, v, rc);
+			}
+		} else if (!strcmp(cmd, "oobpower") && a_rdreg && a_wrreg) {
+			u32 r18 = 0, r19 = 0, en = 0; int raw, mdbm;
+			((rdreg_t)a_rdreg)(oobfe, 0x01, &en);
+			rc = ((wrreg_t)a_wrreg)(oobfe, 0x14, 1);
+			if (!rc) rc = ((rdreg_t)a_rdreg)(oobfe, 0x18, &r18);
+			if (!rc) rc = ((rdreg_t)a_rdreg)(oobfe, 0x19, &r19);
+			raw = ((r19 & 7) << 8) | (r18 & 0xff);
+			mdbm = raw * 125 - 120000;
+			scnprintf(result, sizeof(result), "oobpower rc=%d raw=%d power=%d.%03d dBm en01=%u\n", rc, raw,
+				  mdbm / 1000, (int)abs(mdbm % 1000), en);
+		} else if (!strcmp(cmd, "oobstatus")) {
+			rc = do_oobstatus();
+		} else if (!strcmp(cmd, "oobuntune") && strstr(buf, " force")) {	/* freezes OOB status until reboot */
+			((untune_t)a_untune)(oobfe);
+			scnprintf(result, sizeof(result), "oob untuned\n"); rc = 0;
+		} else {
+			scnprintf(result, sizeof(result), "oob: usage oob <5e6..1002e6 Hz> [772000|1024000|1544000] [inv] | oobstatus | oobpower | oobreg <r> | oobwreg <0x01|0x14> <0|1> | oobuntune force (freezes OOB until reboot)\n");
+		}
+		mutex_unlock(&qt_mutex);
+		return rc == -EINVAL ? -EINVAL : len;
+	}
 	if (n < 2 || idx >= nfe) { scnprintf(result, sizeof(result), "bad command / index\n"); return -EINVAL; }
 	mutex_lock(&qt_mutex);
 	if (!strcmp(cmd, "tune") && n >= 3 && freq >= 40000000 && freq <= 1010000000) {
@@ -141,6 +250,7 @@ static int qt_show(struct seq_file *m, void *v)
 	for (i = 0; i < nfe; i++)
 		seq_printf(m, "fe%d %p cfg+%d tuner=%u demod=%u\n", i, fes[i].fe, fes[i].cfgoff, fes[i].tuner, fes[i].demod);
 	seq_puts(m, result);
+	seq_printf(m, "oob frontend %p\n", oobfe);
 	mutex_unlock(&qt_mutex);
 	return 0;
 }
