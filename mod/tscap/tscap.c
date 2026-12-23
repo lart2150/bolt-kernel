@@ -68,7 +68,9 @@ static unsigned slot_pb[NSLOT] = { 14, 13, 12, 11 };
 static int nslot_pb;
 module_param_array_named(pbs, slot_pb, uint, &nslot_pb, 0444);	/* parser band per slot */
 #define V1_PB (slot_pb[0])	/* v1 one-shot commands default to slot 0's band */
-static int pb_ok(unsigned pb) { return pb < 32 && (PB_OK_MASK >> pb & 1); }
+static int junkpb;	/* research only: 1 = also allow PB 7 and 15 (the junk-injecting bands) */
+module_param(junkpb, int, 0444);
+static int pb_ok(unsigned pb) { return pb < 32 && ((PB_OK_MASK | (junkpb ? 0x8080u : 0)) >> pb & 1); }
 
 typedef int (*f_ret_p1)(unsigned, void *);		/* IB_STAT, PB_SET, PB_APIDX */
 typedef void (*f_v_p1)(unsigned, void *);		/* PB_GET */
