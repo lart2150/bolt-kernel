@@ -13,4 +13,8 @@ OOB=""; [ -n "$OD" ] && [ -n "$OT" ] && [ -n "$OS" ] && [ -n "$OM" ] && OOB="a_d
 RR=$(a __SYM051190) RW=$(a __SYM060116)   # NEXUS_Frontend_ReadRegister / WriteRegister
 [ -n "$OOB" ] && [ -n "$RR" ] && [ -n "$RW" ] && OOB="$OOB a_rdreg=$RR a_wrreg=$RW"
 echo "oob: ${OOB:-not available}"
-insmod "${1:-/root/qamtune.ko}" a_getcfg=$G a_defqam=$D a_tuneqam=$T a_qamstatus=$S a_untune=$U a_mxltune=$M $OOB
+# 8-VSB: GetDefaultVsbSettings=__SYM051136 TuneVsb=__SYM052092 GetVsbStatus=__SYM060817 (optional)
+VD=$(a __SYM051136) VT=$(a __SYM052092) VS=$(a __SYM060817)
+VSB=""; [ -n "$VD" ] && [ -n "$VT" ] && [ -n "$VS" ] && VSB="a_defvsb=$VD a_tunevsb=$VT a_vsbstatus=$VS"
+echo "vsb: ${VSB:-not available}"
+insmod "${1:-/root/qamtune.ko}" a_getcfg=$G a_defqam=$D a_tuneqam=$T a_qamstatus=$S a_untune=$U a_mxltune=$M $OOB $VSB

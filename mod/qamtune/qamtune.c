@@ -23,7 +23,7 @@
  *   echo "oobuntune force"               > /proc/qamtune   AVOID: TiVo's MxL241 Untune clears chip enable reg 0x01
  *                                                        and nothing re-sets it -> frozen status until reboot
  *   echo "oobreg <reg>"                  > /proc/qamtune   read an MxL241 register (NEXUS_Frontend_ReadRegister)
- *   echo "oobwreg <reg> <val>"           > /proc/qamtune   write one (allowlist 0x01/0x14/0x0d/0x64/0x65/0x80f2)
+ *   echo "oobwreg <reg> <val>"           > /proc/qamtune   write one (allowlist 0x01/0x13/0x14/0x0d/0x10/0x64/0x65/0x80f2)
  *   echo "oobpower"                      > /proc/qamtune   RF input power at the current OOB tune: write 0x14=1 (latch),
  *                                                        raw = (0x19&7)<<8 | 0x18&0xff, dBm = raw/8 - 120 (MxLWare RF_RX_PWR)
  *
@@ -32,6 +32,15 @@
  *   panic; 1 non-inverted, 2 inverted), +12 symbolRate (only 772000/1024000/1544000 accepted, default 0 -> error 2).
  *   NEXUS_FrontendOutOfBandStatus: +0..51 settings copy, +77 lock (u8), +80 demod value. Frontend slots: +240
  *   tuneOutOfBand, +244 getOutOfBandStatus; the MxL241 tune impl is identified by its +240 slot.
+ *
+ * 8-VSB (ATSC 1.0) on the MxL603/MN88436 (bcmdriver.ko, 2026-12-22): NEXUS_Frontend_GetDefaultVsbSettings
+ *   (__SYM051136, impl 0x4dddc: memset 64, +8 = 44000000, +29/+30 = 1), NEXUS_Frontend_TuneVsb (__SYM052092 ->
+ *   impl 0x4de0c -> fe+264 = MxL603 tuneVsb __SYM004672), NEXUS_Frontend_GetVsbStatus (__SYM060817 -> impl 0x4ded0,
+ *   memset 140 -> fe+268 = __SYM004688). tuneVsb reads only settings +4 (frequency Hz): MxL603 mode 1, 6 MHz
+ *   ChanTune, MN88436 system 6 (ATSC). Status: +64 lock (u8), +96 value (SNR?), +120/124/128 counters.
+ *   NULL settings only return an error code; the only assert is the device-magic check (ours are MxL603).
+ *   echo "vsb <i> <freq_hz>"            > /proc/qamtune
+ *   echo "vsbstatus <i>"                 > /proc/qamtune
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -56,6 +65,11 @@ module_param(a_mxl241tune, ulong, 0444);	/* MxL241 tuneOutOfBand impl (identifie
 static unsigned long a_rdreg, a_wrreg;	/* optional: NEXUS_Frontend_ReadRegister / WriteRegister thunks */
 module_param(a_rdreg, ulong, 0444);
 module_param(a_wrreg, ulong, 0444);
+static unsigned long a_defvsb, a_tunevsb, a_vsbstatus;	/* optional: 8-VSB on the MxL603 frontends */
+module_param(a_defvsb, ulong, 0444);	/* NEXUS_Frontend_GetDefaultVsbSettings thunk */
+module_param(a_tunevsb, ulong, 0444);	/* NEXUS_Frontend_TuneVsb thunk */
+module_param(a_vsbstatus, ulong, 0444);	/* NEXUS_Frontend_GetVsbStatus thunk */
+#define VSTAT_SZ 140
 
 #define CFG_SZ 700
 #define QSET_SZ 124
@@ -194,11 +208,17 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 			/* allowlist: 0x01 (TOP master enable, as Open does) and 0x14 (power-read latch), 0/1 only;
 			 * output-mode experiments: 0x0D (MPEG-out mode, OOB tune leaves 0xC0), 0x64/0x65 (Broadcom pad cfg,
 			 * open writes C4/07), 8-bit; 0x80F2 (TS out polarity/format, reset 0x8000), 16-bit.
-			 * All restored by a reboot; 0x0D b1 is also cleared by every OOB tune. */
-			int ok = sscanf(buf, "%*s %i %i", &r, &v) == 2 &&
-				 (((r == 0x01 || r == 0x14) && v <= 1) ||
-				  ((r == 0x0d || r == 0x64 || r == 0x65) && v <= 0xff) ||
-				  (r == 0x80f2 && v <= 0xffff));
+			 * 0x10 (tuner bandwidth/app code: 0x49 6 MHz, 0x6F 8 MHz, 0x95 OOB) + 0x13 (start-tune) for the
+			 * above-132-MHz experiment: OOB code 0x95 cuts RF at freq code 0x2100 (132.000 MHz).
+			 * "force" (3rd arg) = any MxL241 reg 0x00-0xFF / 0x8000-0x80FF: I2C only, cannot oops.
+			 * All restored by a reboot; 0x0D b1 is also cleared by every OOB tune; 0x10/0x13 by every OOB tune. */
+			char fw[8] = "";
+			int force = sscanf(buf, "%*s %i %i %7s", &r, &v, fw) == 3 && !strcmp(fw, "force") &&
+				    v <= 0xffff && (r <= 0xff || (r >= 0x8000 && r <= 0x80ff));
+			int ok = force || (sscanf(buf, "%*s %i %i", &r, &v) == 2 &&
+				 (((r == 0x01 || r == 0x14 || r == 0x13) && v <= 1) ||
+				  ((r == 0x0d || r == 0x64 || r == 0x65 || r == 0x10) && v <= 0xff) ||
+				  (r == 0x80f2 && v <= 0xffff)));
 			if (ok) {
 				rc = ((wrreg_t)a_wrreg)(oobfe, r, v);
 				scnprintf(result, sizeof(result), "oobwreg 0x%04x <- 0x%04x rc=%d\n", r, v, rc);
@@ -219,7 +239,7 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 			((untune_t)a_untune)(oobfe);
 			scnprintf(result, sizeof(result), "oob untuned\n"); rc = 0;
 		} else {
-			scnprintf(result, sizeof(result), "oob: usage oob <5e6..1002e6 Hz> [772000|1024000|1544000] [inv] | oobstatus | oobpower | oobreg <r> | oobwreg <0x01|0x14 0/1, 0x0d|0x64|0x65 8b, 0x80f2 16b> | oobuntune force (freezes OOB until reboot)\n");
+			scnprintf(result, sizeof(result), "oob: usage oob <5e6..1002e6 Hz> [772000|1024000|1544000] [inv] | oobstatus | oobpower | oobreg <r> | oobwreg <0x01|0x13|0x14 0/1, 0x0d|0x10|0x64|0x65 8b, 0x80f2 16b> | oobuntune force (freezes OOB until reboot)\n");
 		}
 		mutex_unlock(&qt_mutex);
 		return rc == -EINVAL ? -EINVAL : len;
@@ -237,6 +257,32 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 			rc = ((tuneqam_t)a_tuneqam)(fes[idx].fe, s);
 			scnprintf(result, sizeof(result), "tune fe%u %u Hz QAM%u rc=%d\n", idx, freq, q == 64 ? 64 : 256, rc);
 			kfree(s);
+		}
+	} else if (!strcmp(cmd, "vsb") || !strcmp(cmd, "vsbstatus")) {
+		if (!a_defvsb || !a_tunevsb || !a_vsbstatus) {
+			scnprintf(result, sizeof(result), "vsb: not available (load with VSB addresses)\n");
+		} else if (!strcmp(cmd, "vsb") && n >= 3 && freq >= 40000000 && freq <= 1010000000) {
+			u32 *s = kzalloc(256, GFP_KERNEL);
+			if (s) {
+				((defqam_t)a_defvsb)(s);	/* same (void *) signature */
+				s[1] = freq;			/* +4 frequency Hz: the only field tuneVsb reads */
+				rc = ((tuneqam_t)a_tunevsb)(fes[idx].fe, s);
+				scnprintf(result, sizeof(result), "vsb fe%u %u Hz rc=%d\n", idx, freq, rc);
+				kfree(s);
+			}
+		} else if (!strcmp(cmd, "vsbstatus")) {
+			u8 *st = kzalloc(256, GFP_KERNEL);
+			if (st) {
+				u32 *w = (u32 *)st;
+				int k, m;
+				rc = ((qamstatus_t)a_vsbstatus)(fes[idx].fe, st);
+				m = scnprintf(result, sizeof(result), "vsbstatus fe%u rc=%d lock=%u freq=%u v96=%d v100=%u v104=%u c120=%u c124=%u c128=%u\nraw64..139:",
+					idx, rc, st[64], w[1], (int)w[96 / 4], w[100 / 4], w[104 / 4], w[120 / 4], w[124 / 4], w[128 / 4]);
+				for (k = 64; k < VSTAT_SZ && m < sizeof(result) - 10; k += 4)
+					m += scnprintf(result + m, sizeof(result) - m, " %08x", w[k / 4]);
+				scnprintf(result + m, sizeof(result) - m, "\n");
+				kfree(st);
+			}
 		}
 	} else if (!strcmp(cmd, "status")) {
 		rc = do_status(idx);
