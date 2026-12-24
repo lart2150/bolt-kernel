@@ -46,6 +46,7 @@
 #include <linux/kthread.h>
 #include <linux/completion.h>
 #include <linux/sched.h>
+#include <linux/string.h>
 
 enum F { IB_STAT, PB_GET, PB_SET, PC_DEF, PC_OPEN, PC_CLOSE, PB_APIDX,
 	 MS_DEF, MS_OPEN, MS_DEFSTART, MS_START, MS_GETBUF, MS_READC, MS_STOP, MS_CLOSE,
@@ -61,7 +62,8 @@ module_param_array(fa, ulong, &nfa, 0444);
 /*
  * Private parser bands. Measured on the VOX 2026-12-21 (all-pass from IB 0, 3 MB each): PB 4-6 and 8-14 clean;
  * PB 15 adds ~0.9% junk 188-byte packets (no 0x47) and PB 7 ~20%, on top of the real stream; PB 16+ have no legacy
- * input (SetSettings rc=2). 0..3 are tivoapp's. So only 4-6 and 8-14 are allowed.
+ * input (SetSettings rc=2). 0..3 are tivoapp's. So only 4-6 and 8-14 are allowed. The junk comes from tuner 3's stream
+ * (IB 10): it stops when that tuner loses its signal, whatever input band PB 7/15 are set to (VOX, 2026-12-23).
  */
 #define PB_OK_MASK 0x7f70u	/* bits 4,5,6,8..14 */
 static unsigned slot_pb[NSLOT] = { 14, 13, 12, 11 };
@@ -219,8 +221,8 @@ static void ring_put(struct slot *s, const u8 *src, size_t n)
 			continue;
 		}
 		k = min(n, room);
-		if (k < n) {		/* ring full: keep whole packets only */
-			t = (s->ph + k) % 188;
+		t = (s->ph + k) % 188;	/* bytes of an unfinished packet after this write */
+		if (k < n || (t && room - k < 188 - t)) {	/* ring full: leave out a packet whose end might not fit */
 			k = t <= k ? k - t : 0;
 			s->dropping = 1; s->dropev++;
 		}
@@ -696,15 +698,26 @@ static void slot_status(struct seq_file *m, struct slot *s)
 	}
 }
 
+/* pids after <skip> words; -1 if one is bad, there are more than MAXPIDS, or anything else follows */
 static int parse_pids(const char *s, int skip, unsigned *p)
 {
 	int np = 0, off = 0, i;
+	unsigned v;
 	for (i = 0; i < skip; i++) {
 		if (sscanf(s, " %*s%n", &off) < 0 || !off) return -1;
 		s += off; off = 0;
 	}
-	while (np < MAXPIDS && sscanf(s, " %i%n", &p[np], &off) == 1) { s += off; if (p[np] > 0x1fff) return -1; np++; }
-	return np;
+	while (sscanf(s, " %i%n", &v, &off) == 1) { if (np == MAXPIDS || v > 0x1fff) return -1; p[np++] = v; s += off; }
+	return *skip_spaces(s) ? -1 : np;
+}
+
+/* optional slot number after a command word: -1 = none given, -EINVAL = not a slot ("stop x" must not mean "stop all") */
+static int parse_slot(char *buf, const char *cmd)
+{
+	unsigned v;
+	char *s = strim(skip_spaces(buf) + strlen(cmd));
+	if (!*s) return -1;
+	return kstrtouint(s, 0, &v) || v >= NSLOT ? -EINVAL : (int)v;
 }
 
 static int v1_busy(void)
@@ -720,16 +733,19 @@ static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, lof
 {
 	char buf[128], cmd[16];
 	unsigned a = 0, b = 0, c = 0, p[MAXPIDS];
-	int n, i, ret = len;
+	int n, i, only, ret = len;
 	if (len >= sizeof(buf)) return -EINVAL;
 	if (copy_from_user(buf, ubuf, len)) return -EFAULT;
 	buf[len] = 0;
 	n = sscanf(buf, "%15s %u %u %u", cmd, &a, &b, &c);
 	if (n < 1) return -EINVAL;
 	if (!strcmp(cmd, "stop")) {		/* no tc_mutex: a v1 stream command may be holding it */
-		for (i = 0; i < NSLOT; i++) if (n < 2 || a == i) slots[i].stop_req = 1;
+		only = parse_slot(buf, cmd);
+		if (only == -EINVAL) return -EINVAL;
+		for (i = 0; i < NSLOT; i++) if (only < 0 || only == i) slots[i].stop_req = 1;
 		return len;
 	}
+	if (!strcmp(cmd, "sect")) n = 1 + sscanf(buf, "%*s %u %i %u", &a, &b, &c);	/* pid may be hex, as we print them */
 	if ((!strcmp(cmd, "pbget") && (n < 2 || a > 23)) ||
 	    ((!strcmp(cmd, "pat") || !strcmp(cmd, "ts") || !strcmp(cmd, "sect") || !strcmp(cmd, "tsp") ||
 	      !strcmp(cmd, "stream")) && (n < 2 || a > 12)) ||
@@ -744,13 +760,13 @@ static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, lof
 	gres.n = 0; gres.b[0] = 0;
 	if (!strcmp(cmd, "start")) {
 		int np = parse_pids(buf, 4, p);
-		if (np < 0) { rp("start: pids must be <= 0x1fff, at most %d\n", MAXPIDS); ret = -EINVAL; }
+		if (np < 0) { rp("start: pids must be numbers <= 0x1fff, at most %d\n", MAXPIDS); ret = -EINVAL; }
 		else if (slot_start(&slots[a], b, c, p, np)) ret = -EIO;
 	}
 	else if (!strcmp(cmd, "stream") && n >= 3) {	/* v1 compat: slot 0, blocks until the stream ends */
 		struct slot *s = &slots[0];
 		int np = parse_pids(buf, 3, p);
-		if (np < 0) { rp("stream: pids must be <= 0x1fff\n"); ret = -EINVAL; }
+		if (np < 0) { rp("stream: pids must be numbers <= 0x1fff, at most %d\n", MAXPIDS); ret = -EINVAL; }
 		else if (slot_start(s, a, b, p, np)) ret = -EIO;
 		else {
 			mutex_unlock(&tc_mutex);
@@ -764,9 +780,11 @@ static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, lof
 		}
 	}
 	else if (!strcmp(cmd, "free")) {
-		for (i = 0; i < NSLOT; i++) {
+		only = parse_slot(buf, cmd);
+		if (only == -EINVAL) { rp("free: slot must be 0..%d\n", NSLOT - 1); ret = -EINVAL; }
+		else for (i = 0; i < NSLOT; i++) {
 			struct slot *s = &slots[i];
-			if (n >= 2 && a != i) continue;
+			if (only >= 0 && only != i) continue;
 			if (slot_reap(s) || live_busy(s)) { rp("slot %d busy, kept\n", i); continue; }
 			buf_free(s);
 			rp("slot %d buffer freed\n", i);
@@ -781,7 +799,7 @@ static ssize_t tc_write(struct file *f, const char __user *ubuf, size_t len, lof
 	else if (!strcmp(cmd, "sect") && n >= 4) { unsigned d = V1_PB; sscanf(buf, "%*s %*u %*u %*u %u", &d); do_sect(a, b, c, d); }
 	else if (!strcmp(cmd, "tsp") && n >= 4) {
 		int np = parse_pids(buf, 3, p);
-		if (np > 0) do_tsp(a, b, p, np, V1_PB); else rp("tsp: need 1..8 pids, each <= 0x1fff\n");
+		if (np > 0) do_tsp(a, b, p, np, V1_PB); else { rp("tsp: need 1..%d pids, each a number <= 0x1fff\n", MAXPIDS); ret = -EINVAL; }
 	}
 	else rp("usage: start <slot> <ib> <secs> [pid..] | stop [slot] | stream <ib> <secs> [pid..] | free [slot] | "
 		"ibstat | pbget <pb> | pat <ib> [pb] | ts <ib> <bytes> [pb] | sect <ib> <pid> <secs> [pb] | "
