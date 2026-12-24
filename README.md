@@ -47,7 +47,7 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 - **`mod/bsc`**: read-only I2C scanner for BSC A–E (`f040a300` + {0, 0xcf80, 0xd000, 0x100, 0x200}). Bus E = Nexus tuner bus,
   refused unless `e!`.
 - **`mod/bscsniff`**: passive logger of every transfer on a Nexus-owned BSC channel. **Use `busy=1`** (no sleep, CPU1, ≤10 s):
-  sleep mode misses ~98% of transfers. Timing uses ktime, because the device HZ ≠ our CONFIG_HZ=1000 (never `secs*HZ`).
+  sleep mode misses ~98% of transfers. Timing uses ktime.
 - **`mod/dbgauth`**: prints DBGDIDR/DBGAUTHSTATUS via cp14/cp15 MRC (read-only).
 
 cifs sometimes logs `CIFS VFS: SMB response too long (65616 bytes)` against a modern Samba. The
@@ -136,6 +136,8 @@ function sizes, offset-by-offset disassembly). Highlights:
 - LPAE, CGROUPS, DETECT_HUNG_TASK, LED class/triggers, DEBUG_FS, BSG, USB_MON, IPV6_SIT, XFRM off
 - NETFILTER / NF_CONNTRACK / NET_SCHED / CLS_ACT / IPV6 on (`sk_buff` layout)
 - `KEYS` off — the device has no keyring
+- `HZ_100` — the device ticks at 100 Hz, `brcmstb_defconfig` at 1000. No layout effect, but `HZ` constants are
+  compiled in: cifs built at 1000 had every timeout 10x too long
 
 What remains after the config are TiVo source changes (struct padding), covered by
 `tivo-layout.patch`. The extra TiVo fields are padding only — their semantics aren't known.

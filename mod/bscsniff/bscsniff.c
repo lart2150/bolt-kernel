@@ -71,7 +71,7 @@ static void add(u32 kind, u32 en)
 
 static int sniff_thread(void *unused)
 {
-	s64 end = ktime_to_ns(ktime_get()) + (s64)secs * NSEC_PER_SEC;	/* not jiffies: device HZ != our CONFIG_HZ */
+	s64 end = ktime_to_ns(ktime_get()) + (s64)secs * NSEC_PER_SEC;
 	u32 prev = rd(IIC_EN), en;
 	while (!kthread_should_stop() && ktime_to_ns(ktime_get()) < end) {
 		en = rd(IIC_EN);
