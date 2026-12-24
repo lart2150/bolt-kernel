@@ -23,6 +23,7 @@
 #include <linux/uaccess.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
 
 #define CHIP_ADDR	0x00
 #define DATA_IN(i)	(0x04 + 4 * (i))
@@ -129,6 +130,7 @@ static ssize_t bsc_write(struct file *f, const char __user *ubuf, size_t len, lo
 			if (a < 0x08 || a > 0x77) {
 				p += scnprintf(result + p, RESULT_SZ - p, "   ");
 			} else {
+				cond_resched();		/* on a hung bus every address busy-waits its full ~20 ms */
 				ret = xfer(b, a, NULL, 0, buf, 1);
 				if (!ret) p += scnprintf(result + p, RESULT_SZ - p, " %02x", a);
 				else p += scnprintf(result + p, RESULT_SZ - p, ret == -ENXIO ? " --" : ret == -ETIMEDOUT ? " TT" : " BB");
