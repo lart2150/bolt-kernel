@@ -2,7 +2,8 @@
  * peek: read-only register / kernel-memory inspector for the TiVo Bolt (BCM7439B0).
  *
  *   echo "f040a300 16" > /proc/peek; cat /proc/peek    # 0x16 words of phys regs (0xf0000000-0xf1ffffff)
- *   echo "sym brcm_base_baud0 1" > /proc/peek          # words at a kallsyms symbol (kernel memory)
+ *   echo "sym sys_ptrace 2" > /proc/peek               # words at a kallsyms symbol (kernel memory); the Bolt's
+ *                                                      # kallsyms has text symbols only. Unmapped words show as --------
  *
  * Reads only. A register hole or a clock-gated core can hard-lock the box: one block per call.
  * Beware read side effects on some registers (RX FIFOs, clear-on-read status).
@@ -32,6 +33,7 @@ static char req_sym[KSYM_NAME_LEN];
 static int peek_show(struct seq_file *m, void *v)
 {
 	unsigned int i;
+	u32 w;
 	mutex_lock(&peek_mutex);
 	if (req_is_sym) {
 		unsigned long a = kallsyms_lookup_name(req_sym);
@@ -41,7 +43,8 @@ static int peek_show(struct seq_file *m, void *v)
 			seq_printf(m, "%s = %08lx\n", req_sym, a);
 			for (i = 0; i < req_count; i++) {
 				if (!(i & 3)) seq_printf(m, "%08lx:", a + 4 * i);
-				seq_printf(m, " %08x", ((u32 *)a)[i]);
+				if (probe_kernel_read(&w, (void *)(a + 4 * i), 4)) seq_puts(m, " --------");
+				else seq_printf(m, " %08x", w);
 				if ((i & 3) == 3 || i == req_count - 1) seq_putc(m, '\n');
 			}
 		}
