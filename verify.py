@@ -40,16 +40,19 @@ crc_bad = [n for n in mod if n in dev and dev[n] != mod[n]]
 nm = subprocess.run([NM, ko], capture_output=True, text=True).stdout
 undU = [p[-1] for p in (l.split() for l in nm.splitlines()) if len(p) >= 2 and p[-2] == "U"]
 und_missing = sorted(set(s for s in undU if s not in dev))
+# imports without a __versions entry: the kernel refuses them, or force-loads with no CRC check if there are none at all
+unversioned = sorted((set(undU) | {"module_layout"}) - set(mod))
 
 print("ko:        ", ko)
 print("vermagic:  ", repr(vermagic), "->", "OK" if vm_ok else "MISMATCH")
 print("versioned imports:", len(mod), "| crc-missing:", len(crc_missing), "| crc-mismatch:", len(crc_bad))
 if crc_missing: print("   crc-missing:", crc_missing[:20])
 if crc_bad: print("   crc-mismatch:", crc_bad[:20])
+if unversioned: print("imports with no version entry:", len(unversioned), unversioned[:20])
 print("undefined syms NOT provided by kernel:", len(und_missing))
 used_local = sorted(set(mod) & set(local))
 if used_local: print("needs sibling module(s) loaded first for:", used_local)
 if und_missing: print("   ->", und_missing[:30])
-loadable = vm_ok and not crc_missing and not crc_bad and not und_missing
+loadable = vm_ok and not crc_missing and not crc_bad and not und_missing and not unversioned
 print("WILL LOAD ON BOLT:", "YES" if loadable else "NO (fix the above)")
 sys.exit(0 if loadable else 1)
