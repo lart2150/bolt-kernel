@@ -1,0 +1,259 @@
+--- xpad.c.orig	2026-10-16 22:17:40.880551288 -0500
++++ xpad.c	2026-10-16 22:29:27.968390085 -0500
+@@ -283,6 +283,20 @@
+ 	unsigned char *odata;		/* output data */
+ 	dma_addr_t odata_dma;
+ 	struct mutex odata_mutex;
++	/*
++	 * Backport of upstream "Input: xpad - correctly handle concurrent LED and FF
++	 * requests": never submit irq_out while it is in flight, and never touch odata
++	 * while it is being transmitted. Rumble packets are staged in ff_pkt and sent
++	 * from the completion handler once the URB is idle (newest one wins).
++	 */
++	spinlock_t odata_lock;		/* protects the fields below and odata */
++	bool irq_out_active;		/* irq_out URB in flight */
++	bool ff_pending;		/* ff_pkt waiting to be sent */
++	unsigned char ff_pkt[XPAD_PKT_LEN];
++	unsigned int ff_len;
++	bool led_pending;		/* led_pkt waiting to be sent (goes before ff) */
++	unsigned char led_pkt[XPAD_PKT_LEN];
++	unsigned int led_len;
+ #endif
+ 
+ #if defined(CONFIG_JOYSTICK_XPAD_LEDS)
+@@ -536,18 +550,55 @@
+ }
+ 
+ #if defined(CONFIG_JOYSTICK_XPAD_FF) || defined(CONFIG_JOYSTICK_XPAD_LEDS)
++/* Called with odata_lock held: send the next staged packet (LED first) if the URB is idle. */
++static int xpad_try_sending_next_out_packet(struct usb_xpad *xpad)
++{
++	int error;
++
++	if (xpad->irq_out_active)
++		return 0;
++
++	if (xpad->led_pending) {
++		memcpy(xpad->odata, xpad->led_pkt, xpad->led_len);
++		xpad->irq_out->transfer_buffer_length = xpad->led_len;
++		xpad->led_pending = false;
++	} else if (xpad->ff_pending) {
++		memcpy(xpad->odata, xpad->ff_pkt, xpad->ff_len);
++		xpad->irq_out->transfer_buffer_length = xpad->ff_len;
++		xpad->ff_pending = false;
++	} else {
++		return 0;
++	}
++
++	error = usb_submit_urb(xpad->irq_out, GFP_ATOMIC);
++	if (error) {
++		dev_err(&xpad->intf->dev,
++			"%s - usb_submit_urb failed with result %d\n",
++			__func__, error);
++		return error;
++	}
++
++	xpad->irq_out_active = true;
++	return 0;
++}
++
+ static void xpad_irq_out(struct urb *urb)
+ {
+ 	struct usb_xpad *xpad = urb->context;
+ 	struct device *dev = &xpad->intf->dev;
+ 	int retval, status;
++	unsigned long flags;
+ 
+ 	status = urb->status;
+ 
++	spin_lock_irqsave(&xpad->odata_lock, flags);
++
+ 	switch (status) {
+ 	case 0:
+-		/* success */
+-		return;
++		/* success: send whatever was queued while this one was in flight */
++		xpad->irq_out_active = false;
++		xpad_try_sending_next_out_packet(xpad);
++		break;
+ 
+ 	case -ECONNRESET:
+ 	case -ENOENT:
+@@ -555,19 +606,23 @@
+ 		/* this urb is terminated, clean up */
+ 		dev_dbg(dev, "%s - urb shutting down with status: %d\n",
+ 			__func__, status);
+-		return;
++		xpad->irq_out_active = false;
++		break;
+ 
+ 	default:
+ 		dev_dbg(dev, "%s - nonzero urb status received: %d\n",
+ 			__func__, status);
+-		goto exit;
++		/* retry the same packet; odata is untouched while active */
++		retval = usb_submit_urb(urb, GFP_ATOMIC);
++		if (retval) {
++			dev_err(dev, "%s - usb_submit_urb failed with result %d\n",
++				__func__, retval);
++			xpad->irq_out_active = false;
++		}
++		break;
+ 	}
+ 
+-exit:
+-	retval = usb_submit_urb(urb, GFP_ATOMIC);
+-	if (retval)
+-		dev_err(dev, "%s - usb_submit_urb failed with result %d\n",
+-			__func__, retval);
++	spin_unlock_irqrestore(&xpad->odata_lock, flags);
+ }
+ 
+ static int xpad_init_output(struct usb_interface *intf, struct usb_xpad *xpad)
+@@ -586,6 +641,10 @@
+ 	}
+ 
+ 	mutex_init(&xpad->odata_mutex);
++	spin_lock_init(&xpad->odata_lock);
++	xpad->irq_out_active = false;
++	xpad->ff_pending = false;
++	xpad->led_pending = false;
+ 
+ 	xpad->irq_out = usb_alloc_urb(0, GFP_KERNEL);
+ 	if (!xpad->irq_out) {
+@@ -631,60 +690,71 @@
+ static int xpad_play_effect(struct input_dev *dev, void *data, struct ff_effect *effect)
+ {
+ 	struct usb_xpad *xpad = input_get_drvdata(dev);
++	unsigned char *p = xpad->ff_pkt;
++	unsigned long flags;
++	unsigned int len;
++	int retval;
+ 
+ 	if (effect->type == FF_RUMBLE) {
+ 		__u16 strong = effect->u.rumble.strong_magnitude;
+ 		__u16 weak = effect->u.rumble.weak_magnitude;
+ 
++		spin_lock_irqsave(&xpad->odata_lock, flags);
++
+ 		switch (xpad->xtype) {
+ 
+ 		case XTYPE_XBOX:
+-			xpad->odata[0] = 0x00;
+-			xpad->odata[1] = 0x06;
+-			xpad->odata[2] = 0x00;
+-			xpad->odata[3] = strong / 256;	/* left actuator */
+-			xpad->odata[4] = 0x00;
+-			xpad->odata[5] = weak / 256;	/* right actuator */
+-			xpad->irq_out->transfer_buffer_length = 6;
+-
+-			return usb_submit_urb(xpad->irq_out, GFP_ATOMIC);
++			p[0] = 0x00;
++			p[1] = 0x06;
++			p[2] = 0x00;
++			p[3] = strong / 256;	/* left actuator */
++			p[4] = 0x00;
++			p[5] = weak / 256;	/* right actuator */
++			len = 6;
++			break;
+ 
+ 		case XTYPE_XBOX360:
+-			xpad->odata[0] = 0x00;
+-			xpad->odata[1] = 0x08;
+-			xpad->odata[2] = 0x00;
+-			xpad->odata[3] = strong / 256;  /* left actuator? */
+-			xpad->odata[4] = weak / 256;	/* right actuator? */
+-			xpad->odata[5] = 0x00;
+-			xpad->odata[6] = 0x00;
+-			xpad->odata[7] = 0x00;
+-			xpad->irq_out->transfer_buffer_length = 8;
+-
+-			return usb_submit_urb(xpad->irq_out, GFP_ATOMIC);
++			p[0] = 0x00;
++			p[1] = 0x08;
++			p[2] = 0x00;
++			p[3] = strong / 256;  /* left actuator? */
++			p[4] = weak / 256;	/* right actuator? */
++			p[5] = 0x00;
++			p[6] = 0x00;
++			p[7] = 0x00;
++			len = 8;
++			break;
+ 
+ 		case XTYPE_XBOX360W:
+-			xpad->odata[0] = 0x00;
+-			xpad->odata[1] = 0x01;
+-			xpad->odata[2] = 0x0F;
+-			xpad->odata[3] = 0xC0;
+-			xpad->odata[4] = 0x00;
+-			xpad->odata[5] = strong / 256;
+-			xpad->odata[6] = weak / 256;
+-			xpad->odata[7] = 0x00;
+-			xpad->odata[8] = 0x00;
+-			xpad->odata[9] = 0x00;
+-			xpad->odata[10] = 0x00;
+-			xpad->odata[11] = 0x00;
+-			xpad->irq_out->transfer_buffer_length = 12;
+-
+-			return usb_submit_urb(xpad->irq_out, GFP_ATOMIC);
++			p[0] = 0x00;
++			p[1] = 0x01;
++			p[2] = 0x0F;
++			p[3] = 0xC0;
++			p[4] = 0x00;
++			p[5] = strong / 256;
++			p[6] = weak / 256;
++			p[7] = 0x00;
++			p[8] = 0x00;
++			p[9] = 0x00;
++			p[10] = 0x00;
++			p[11] = 0x00;
++			len = 12;
++			break;
+ 
+ 		default:
+ 			dev_dbg(&xpad->dev->dev,
+ 				"%s - rumble command sent to unsupported xpad type: %d\n",
+ 				__func__, xpad->xtype);
++			spin_unlock_irqrestore(&xpad->odata_lock, flags);
+ 			return -1;
+ 		}
++
++		xpad->ff_len = len;
++		xpad->ff_pending = true;
++		retval = xpad_try_sending_next_out_packet(xpad);
++
++		spin_unlock_irqrestore(&xpad->odata_lock, flags);
++		return retval;
+ 	}
+ 
+ 	return 0;
+@@ -715,15 +785,19 @@
+ 
+ static void xpad_send_led_command(struct usb_xpad *xpad, int command)
+ {
+-	if (command >= 0 && command < 14) {
+-		mutex_lock(&xpad->odata_mutex);
+-		xpad->odata[0] = 0x01;
+-		xpad->odata[1] = 0x03;
+-		xpad->odata[2] = command;
+-		xpad->irq_out->transfer_buffer_length = 3;
+-		usb_submit_urb(xpad->irq_out, GFP_KERNEL);
+-		mutex_unlock(&xpad->odata_mutex);
+-	}
++	unsigned long flags;
++
++	if (command < 0 || command >= 14)
++		return;
++
++	spin_lock_irqsave(&xpad->odata_lock, flags);
++	xpad->led_pkt[0] = 0x01;
++	xpad->led_pkt[1] = 0x03;
++	xpad->led_pkt[2] = command;
++	xpad->led_len = 3;
++	xpad->led_pending = true;
++	xpad_try_sending_next_out_packet(xpad);
++	spin_unlock_irqrestore(&xpad->odata_lock, flags);
+ }
+ 
+ static void xpad_led_set(struct led_classdev *led_cdev,

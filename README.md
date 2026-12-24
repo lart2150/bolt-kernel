@@ -54,8 +54,8 @@ cifs sometimes logs `CIFS VFS: SMB response too long (65616 bytes)` against a mo
 earlier gcc 4.9.2 builds do the same, and data is unaffected.
 
 Not load-tested: cuse and the USB-serial drivers (ch341, pl2303, ftdi_sio, cp210x, cdc-acm).
-Those module sources are copies of the in-tree drivers, with xpad carrying a backported output
-queue, and are not included here.
+`./fetch-drivers.sh` copies the sources of the fuse, cifs, crypto, USB-serial and xpad modules from the submodule
+into `mod/`. Only our Makefiles and the xpad output-queue patch are tracked here.
 
 ## Layout
 
@@ -71,7 +71,9 @@ queue, and are not included here.
 | `prepare.sh` | one-time: build image, apply patch, configure, `modules_prepare` |
 | `kbuild.sh <dir>` | build a module dir against the prepared tree |
 | `verify.py <ko>` | vermagic + CRC + undefined-symbol go/no-go against the device table |
+| `fetch-drivers.sh` | copies the in-tree drivers we build as modules into `mod/` (untracked) and applies `mod/xpad/xpad-out-queue.patch` |
 | `mod/hello/` | smoke-test module |
+| `mod/offsets/` | `offsetof`/`sizeof` probe, for comparing struct layouts with the device |
 
 ## Usage
 

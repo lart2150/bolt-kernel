@@ -7,3 +7,10 @@ modules.order
 Module.symvers
 *.prev
 *.pre-*
+# copied from stblinux by fetch-drivers.sh
+/mod/cifs/
+/mod/fuse/
+/mod/cifscrypto/*.c
+/mod/usbserial/*.[ch]
+/mod/usbserial_layoutcheck/*.c
+/mod/xpad/*.[ch]
