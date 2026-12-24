@@ -78,7 +78,7 @@ static int d_open(struct inode *i, struct file *f)
 	unsigned n, start, k;
 	unsigned long flags;
 	if (!s) return -ENOMEM;
-	s->d = vmalloc(sizeof(struct ev) * RING);
+	s->d = vzalloc(sizeof(struct ev) * RING);
 	if (!s->d) { kfree(s); return -ENOMEM; }
 	spin_lock_irqsave(&rlock, flags);
 	n = count; start = (head + RING - count) & (RING - 1);
@@ -132,7 +132,7 @@ static int __init sniff_init(void)
 			return -EINVAL;
 		}
 	}
-	ring = vmalloc(sizeof(*ring) * RING);
+	ring = vzalloc(sizeof(*ring) * RING);	/* zeroed: the records' padding goes to userspace too */
 	if (!ring) return -ENOMEM;
 
 	spin_lock_irqsave(&port->lock, flags);
@@ -140,7 +140,7 @@ static int __init sniff_init(void)
 	orig_in = port->serial_in; orig_out = port->serial_out;
 	port->serial_in = sniff_in; port->serial_out = sniff_out;
 	spin_unlock_irqrestore(&port->lock, flags);
-	proc_create("uartsniff", 0644, NULL, &fops);
+	proc_create("uartsniff", 0600, NULL, &fops);	/* root only: this is the crypto MCU link */
 	printk(KERN_INFO "uartsniff: hooked ttyS%d @%08llx irq %d (in %p out %p)\n", line,
 	       (unsigned long long)port->mapbase, port->irq, orig_in, orig_out);
 	return 0;
