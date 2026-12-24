@@ -634,7 +634,7 @@ out:
 		s->setup_rc = -EIO;
 		complete(&s->setup_done);
 	}
-	complete(&s->done);
+	complete_all(&s->done);	/* stays done: slot_running() tests it after a "stream" writer has waited on it */
 	for (;;) {			/* park until reaped */
 		set_current_state(TASK_INTERRUPTIBLE);
 		if (kthread_should_stop()) break;
