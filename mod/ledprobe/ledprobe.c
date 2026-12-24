@@ -3,7 +3,7 @@
  * (0xf0417400 bank, DATA +4, IODIR +8): `pulses` x (on `on_ms`, off `off_ms`), then restores it to 0.
  * Allowlist = bits 9, 15, 16 (aon0 outputs that read 0 at rest, 2026-12-20). Refuses unless the bit is
  * an output and currently 0. Read-modify-write of that bit only, IRQs off.
- * Params: bit=<9|15|16> pulses=3 on_ms=2000 off_ms=1000
+ * Params: bit=<9|15|16> pulses=3 (1-100) on_ms=2000 off_ms=1000 (1-10000)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -46,6 +46,10 @@ static int __init ledprobe_init(void)
 
 	if (bit != 9 && bit != 15 && bit != 16) {
 		printk(KERN_ERR "ledprobe: bit=%d not in allowlist {9,15,16}\n", bit);
+		return -EINVAL;
+	}
+	if (pulses < 1 || pulses > 100 || on_ms < 1 || on_ms > 10000 || off_ms < 1 || off_ms > 10000) {	/* msleep(-1) is 49 days */
+		printk(KERN_ERR "ledprobe: pulses must be 1-100, on_ms and off_ms 1-10000\n");
 		return -EINVAL;
 	}
 	m = 1u << bit;

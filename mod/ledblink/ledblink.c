@@ -7,7 +7,7 @@
  * On load: `count` cycles of `ms` each, alternating green on/yellow off, then green off/yellow on;
  * then both bits are restored to their state before the test. Only bits 11 and 13 are ever changed
  * (read-modify-write with IRQs off). Refuses to run unless both are configured as outputs.
- * Params: count=10 ms=500 mode=0 (0 alternate, 1 green only, 2 yellow only)
+ * Params: count=10 (1-100) ms=500 (1-5000) mode=0 (0 alternate, 1 green only, 2 yellow only)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -49,6 +49,10 @@ static int __init ledblink_init(void)
 	u32 dir, orig, a, b;
 	int i;
 
+	if (count < 1 || count > 100 || ms < 1 || ms > 5000) {	/* insmod blocks for 2 * count * ms, and msleep(-1) is 49 days */
+		printk(KERN_ERR "ledblink: count must be 1-100 and ms 1-5000\n");
+		return -EINVAL;
+	}
 	p = ioremap(AON0_PHYS, 0x20);
 	if (!p) return -ENOMEM;
 	dir = __raw_readl(p + IODIR);

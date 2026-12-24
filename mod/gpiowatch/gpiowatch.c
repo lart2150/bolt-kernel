@@ -111,7 +111,7 @@ static int __init gw_init(void)
 	int b;
 	for (b = 0; b < NB; b++) {
 		banks[b].p = ioremap(banks[b].phys, 0x20);
-		if (!banks[b].p) return -ENOMEM;
+		if (!banks[b].p) { while (b--) iounmap(banks[b].p); return -ENOMEM; }
 		banks[b].data = __raw_readl(banks[b].p + 4); banks[b].dir = __raw_readl(banks[b].p + 8);
 	}
 	t0 = jiffies;
