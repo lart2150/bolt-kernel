@@ -90,7 +90,8 @@ static ssize_t peek_write(struct file *f, const char __user *ubuf, size_t len, l
 	return len;
 }
 
-static int peek_open(struct inode *i, struct file *f) { return single_open(f, peek_show, NULL); }
+/* sized for MAXW words (46 bytes per 4 words): a too small seq buffer would re-run show and read the registers again */
+static int peek_open(struct inode *i, struct file *f) { return single_open_size(f, peek_show, NULL, 16384); }
 static const struct file_operations peek_fops = {
 	.owner = THIS_MODULE, .open = peek_open, .read = seq_read, .write = peek_write,
 	.llseek = seq_lseek, .release = single_release,
