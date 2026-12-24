@@ -60,14 +60,15 @@ static inline void wr(int b, unsigned o, u32 v) { __raw_writel(v, base[b] + o); 
 /* returns 0 ok, -ENXIO no ack, -ETIMEDOUT, -EBUSY */
 static int xfer(int b, u8 addr, const u8 *w, int wlen, u8 *r, int rlen)
 {
-	u32 s_ca = rd(b, CHIP_ADDR), s_cnt = rd(b, CNT), s_ctl = rd(b, CTL), s_hi = rd(b, CTLHI);
+	u32 s_ca, s_cnt, s_ctl, s_hi, en;
 	int i, t, ret = 0, dtf;
-	u32 en;
 
 	for (t = 0; rd(b, IIC_EN) & EN_ENABLE; t++) {	/* someone else mid-transfer */
 		if (t > 2000) return -EBUSY;
 		udelay(5);
 	}
+	/* save only now: the other user's transfer may have rewritten these while we waited */
+	s_ca = rd(b, CHIP_ADDR); s_cnt = rd(b, CNT); s_ctl = rd(b, CTL); s_hi = rd(b, CTLHI);
 	wr(b, IIC_EN, 0);
 	wr(b, CTLHI, 0x40);				/* 32-bit data registers */
 	wr(b, CHIP_ADDR, (addr << 1) | (wlen ? 0 : 1));
