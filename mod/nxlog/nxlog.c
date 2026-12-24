@@ -8,7 +8,8 @@
  *   cat /proc/nxlog                       raw 128-byte records (struct rec); blocks for more, EOF once off and drained
  *   cat /proc/nxlog_stat                  calls in flight, then per ioctl number: count, total us, max us
  *   echo off > /proc/nxlog                unhook. Fails with EBUSY while a timed call is still running: run it again
- *   echo "mute <nr>.."   > /proc/nxlog    count these but keep them out of the log; "unmute" clears the list
+ *   echo "mute <nr>.."   > /proc/nxlog    count these but keep them out of the log; "unmute <nr>.." undoes it, "unmute" for all
+ *   echo "only <nr>.."   > /proc/nxlog    log just these: mutes everything else, whatever was muted before. "unmute" adds more
  *   echo "notime <nr>.." > /proc/nxlog    log these on entry only (calls that block); "time <nr>.." undoes it
  *   echo "words <n> <nr>.." > /proc/nxlog  these calls have an argument block of n words (0-8). Default 0 = record no arguments
  *   echo "deref <nr> <word>" > /proc/nxlog  also record the 48 bytes that argument word <word> (0-7) points to
@@ -73,6 +74,7 @@ static DEFINE_SPINLOCK(lock);	/* ring, counters, active[]; process context only 
 struct callstat { u32 n, max; u64 sum; };
 static struct callstat *stats;
 static DECLARE_BITMAP(muted, NIDX);
+static DECLARE_BITMAP(newmute, NIDX);	/* being built by "only"; ctl_mutex */
 static DECLARE_BITMAP(notime, NIDX);
 static u8 nwords[NIDX];		/* size of the argument block, 0 = unknown: record nothing */
 static u8 deref[NIDX];		/* argument word + 1, 0 = none */
@@ -255,7 +257,7 @@ static ssize_t nx_write(struct file *f, const char __user *u, size_t len, loff_t
 	mutex_lock(&ctl_mutex);
 	if (!strcmp(cmd, "on")) rc = hook();
 	else if (!strcmp(cmd, "off")) rc = unhook();
-	else if (!strcmp(cmd, "unmute")) bitmap_zero(muted, NIDX);
+	else if (!strcmp(cmd, "unmute") && !*skip_spaces(s)) bitmap_zero(muted, NIDX);
 	else if (!strcmp(cmd, "clear")) {
 		spin_lock(&lock);
 		count = 0; dropped = 0; lost = 0; memset(stats, 0, sizeof(*stats) * NIDX);
@@ -271,10 +273,23 @@ static ssize_t nx_write(struct file *f, const char __user *u, size_t len, loff_t
 			nwords[idx(v)] = w;
 		}
 		if (!got) rc = -EINVAL;
-	} else if (!strcmp(cmd, "mute") || !strcmp(cmd, "notime") || !strcmp(cmd, "time")) {
+	} else if (!strcmp(cmd, "only")) {
+		bitmap_fill(newmute, NIDX);
+		for (; sscanf(s, " %i%n", &v, &off) == 1; s += off, got++) {
+			if (idx(v) == NIDX - 1) break;
+			clear_bit(idx(v), newmute);
+		}
+		if (!got || *skip_spaces(s)) rc = -EINVAL;	/* a bad number: keep the old filter */
+		else {
+			spin_lock(&lock);
+			bitmap_copy(muted, newmute, NIDX);
+			spin_unlock(&lock);
+		}
+	} else if (!strcmp(cmd, "mute") || !strcmp(cmd, "unmute") || !strcmp(cmd, "notime") || !strcmp(cmd, "time")) {
 		while (sscanf(s, " %i%n", &v, &off) == 1) {
 			if (idx(v) == NIDX - 1) { rc = -EINVAL; break; }
 			if (*cmd == 'm') set_bit(idx(v), muted);
+			else if (*cmd == 'u') clear_bit(idx(v), muted);
 			else if (*cmd == 'n') set_bit(idx(v), notime);
 			else clear_bit(idx(v), notime);
 			s += off; got++;
@@ -316,7 +331,8 @@ static int st_show(struct seq_file *m, void *v)
 {
 	s64 now = ktime_to_ns(ktime_get());
 	int i;
-	seq_printf(m, "hooked %d inflight %d queued %u dropped %lu\n", hooked, atomic_read(&inflight), count, dropped);
+	seq_printf(m, "hooked %d inflight %d queued %u dropped %lu%s\n", hooked, atomic_read(&inflight), count, dropped,
+		   test_bit(NIDX - 1, muted) ? " filter: only" : "");	/* nothing but "only" mutes the last slot */
 	for (i = 0; i < NACT; i++) {
 		u32 pid, cmd; s64 ns;
 		spin_lock(&lock); pid = active[i].pid; cmd = active[i].cmd; ns = active[i].ns; spin_unlock(&lock);

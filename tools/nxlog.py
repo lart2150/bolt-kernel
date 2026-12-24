@@ -2,20 +2,27 @@
 """Decode the Nexus call log of bolt-kernel mod/nxlog.
 
   nxlog.py names libnexus.so              build the ioctl -> function table (once; needs arm-linux-gnueabihf-objdump)
-  nxlog.py setup [--quiet]                print the commands that tell the module each call's argument size, and which
+  nxlog.py names [--only LIST] [--skip LIST]   show the names in the table, to see what a filter for setup matches
+  nxlog.py setup [--quiet] [--only LIST] [--skip LIST]
+                                          print the commands that tell the module each call's argument size, and which
                                           structs to record for the calls decoded below, and
                                           mute the callback polling. Send each line to /proc/nxlog:
       nxlog.py setup | ssh BOX 'while read -r l; do echo "$l" > /proc/nxlog; done'
       --quiet         also mute the routine polling (section reads, live buffer draining, captions): ~1300 calls/s of
                       an idle TiVo become ~8. That includes PidChannel_Open, so leave it out to see which PIDs are used
+      --only LIST     log just the calls in the list, on the box itself, so that the rest doesn't fill its buffer
+      --skip LIST     don't log these; wins over --only
+                      LIST = name prefixes with commas between them. NEXUS_ can be left out, * stands for anything:
+                      --only Frontend_,I2c_ --skip 'Frontend_Get,*Status'. Every setup replaces the filter of the one before,
+                      also while logging. Muted calls are still counted in /proc/nxlog_stat
   nxlog.py decode [log.bin|-] [options]   print the log; "-" or nothing = stdin, so it can follow a live `cat /proc/nxlog`
       --procs FILE    "pid name" lines (see README), to show program names instead of pids
-      --only RE / --skip RE   function names to show / to leave out
+      --only RE / --skip RE   function names to show / to leave out, of those that were logged (regular expressions)
   nxlog.py stat [stat.txt|-] [-n 30]      the busiest calls from /proc/nxlog_stat, plus any still running
 
 The table is written next to this script (nexus_calls.json) and isn't tracked: it comes from TiVo's libnexus.so.
 """
-import argparse, json, os, re, struct, subprocess, sys
+import argparse, fnmatch, json, os, re, struct, subprocess, sys
 
 TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'nexus_calls.json')
 REC = struct.Struct('<QIIIiII16s8I12I')
@@ -120,6 +127,28 @@ def load():
     try: return {int(k, 16): [n, {int(i): w for i, w in a.items()}, r] for k, (n, a, r) in json.load(open(TABLE)).items()}
     except FileNotFoundError: sys.exit(f'no {TABLE}: run "nxlog.py names <libnexus.so>" first')
 
+def matching(table, lst):
+    """The call numbers whose name begins with one of the comma-separated prefixes. One that matches nothing is a typo."""
+    out = set()
+    for p in filter(None, (p.strip() for p in lst.split(','))):
+        hit = {k for k, v in table.items() if fnmatch.fnmatchcase(v[0], p + '*') or fnmatch.fnmatchcase(v[0], 'NEXUS_' + p + '*')}
+        if not hit: sys.exit(f'no call matches {p!r} (upper and lower case matter). See "nxlog.py names"')
+        out |= hit
+    if not out: sys.exit('empty --only or --skip list')
+    return out
+
+def chosen(table, o):
+    """The calls picked by --only and --skip"""
+    keep = set(table) if o.only is None else matching(table, o.only)
+    if o.skip is not None: keep -= matching(table, o.skip)
+    if not keep: sys.exit('--skip leaves nothing to log')
+    return keep
+
+def lines(cmd, nrs):
+    """The module takes up to 2000 characters at a time"""
+    nrs = sorted(nrs)
+    for i in range(0, len(nrs), 180): yield ' '.join([cmd, *(f'{k:#x}' for k in nrs[i:i + 180])])
+
 def records(f):
     buf = b''
     while True:
@@ -173,14 +202,20 @@ def stat(o):
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 sp = ap.add_subparsers(dest='cmd', required=True)
-p = sp.add_parser('names'); p.add_argument('lib')
-sp.add_parser('setup').add_argument('--quiet', action='store_true')
+p = sp.add_parser('names'); p.add_argument('lib', nargs='?')
+for a in ('--only', '--skip'): p.add_argument(a)
+p = sp.add_parser('setup'); p.add_argument('--quiet', action='store_true')
+for a in ('--only', '--skip'): p.add_argument(a)
 p = sp.add_parser('decode'); p.add_argument('file', nargs='?', default='-')
 for a in ('--procs', '--only', '--skip'): p.add_argument(a)
 p = sp.add_parser('stat'); p.add_argument('file', nargs='?', default='-'); p.add_argument('-n', type=int, default=30)
 o = ap.parse_args()
 try:
-    if o.cmd == 'names':
+    if o.cmd == 'names' and not o.lib:
+        t = load(); keep = chosen(t, o)
+        for k in sorted(keep, key=lambda k: t[k][0]): print(f'{k:#x} {t[k][0]}')
+        print(f'{len(keep)} of {len(t)} calls', file=sys.stderr)
+    elif o.cmd == 'names':
         t = build_names(o.lib)
         json.dump({f'{k:#x}': v for k, v in sorted(t.items())}, open(TABLE, 'w'), indent=0)
         print(f'{len(t)} calls -> {TABLE}')
@@ -194,7 +229,13 @@ try:
         for name, (w, _) in KNOWN.items():
             if w is not None and name in nr: print(f'deref {nr[name]:#x} {w}')
         # callback plumbing in every Nexus process: 0x656405 blocks for seconds, the others poll about 10 times a second each
-        print('notime 0x656405'); print('mute 0x656405 0x656412 0x656401')
-        if o.quiet: print('mute', *(f'{k:#x}' for k, v in sorted(t.items()) if ROUTINE.match(v[0])))
+        print('notime 0x656405')
+        if o.only is None:
+            print('unmute'); print('mute 0x656405 0x656412 0x656401')
+            if o.skip is not None: print(*lines('mute', matching(t, o.skip)), sep='\n')
+        else:                   # one "only", which drops the previous filter, then the rest of a long list
+            first, *more = lines('only', chosen(t, o))
+            print(first, *(l.replace('only', 'unmute', 1) for l in more), sep='\n')
+        if o.quiet: print(*lines('mute', {k for k, v in t.items() if ROUTINE.match(v[0])}), sep='\n')
     else: {'decode': decode, 'stat': stat}[o.cmd](o)
 except (BrokenPipeError, KeyboardInterrupt): sys.stderr.close()

@@ -28,7 +28,7 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 | i2clog (+ `tools/i2clog.py`) | main Bolt (VOX): 110 s with live TV and channel changes, 8,760 transfers, 0 dropped, 0 errors. bscsniff ran alongside: the 5,616 transfers both logged had the same data, and it saw none that i2clog didn't. off, rmmod | OK |
 | qamtune | eBay Bolt: QAM (64/256), 8-VSB and MxL241 OOB tunes; main Bolt (VOX, antenna): 8-VSB on all 4 tuners | OK |
 | tscap | main Bolt: 4 OTA carriers at once for 10 min, 0 drops, ffprobe-clean; eBay Bolt: 4 x DOCSIS, 4 x 256-QAM and 4 x OTA for 30 min | OK |
-| nxlog (+ `tools/nxlog.py`) | main Bolt (VOX): 4 min at ~1,800 calls/s with channel changes, pause and a recording; 0 records lost; off, rmmod | OK |
+| nxlog (+ `tools/nxlog.py`) | main Bolt (VOX): 4 min at ~1,800 calls/s with channel changes, pause and a recording; 0 records lost; off, rmmod. Prefix filter: 95 s of `--only Frontend_` with channel changes, tightened with `--skip` while logging | OK |
 | dbgauth | eBay + main Bolt: ARM debug ID/auth (cp14/cp15 reads); DBGAUTHSTATUS=0xaa on both | OK |
 
 ### Probe modules (ported from mini-kernel)
@@ -94,6 +94,15 @@ ssh BOX 'echo off > /proc/nxlog && rmmod nxlog'
 
 The log is a 2 MB buffer in RAM (16,384 calls, about 9 s of an idle TiVo without the mutes), so keep a reader attached. `setup --quiet` mutes the
 routine polling too, which leaves about 8 calls/s: 30 minutes or more in the buffer, a few MB per hour on disk.
+
+To log only some calls, give `setup` a list of name prefixes. The box then leaves out the rest, so the buffer lasts far longer
+(they are still counted in `nxlog_stat`). `NEXUS_` can be left out, `*` stands for anything, and `--skip` wins over `--only`.
+It can be changed while logging: each `setup` replaces the filter of the one before.
+
+```bash
+tools/nxlog.py names --only Frontend_,I2c_                     # what would that match?
+tools/nxlog.py setup --only Frontend_ --skip 'Frontend_Get,*Status' | ssh BOX 'while read -r l; do echo "$l" > /proc/nxlog; done'
+```
 
 ### Logging Nexus's I2C transfers
 
