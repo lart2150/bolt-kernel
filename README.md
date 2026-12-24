@@ -24,7 +24,7 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 | gpiowatch | eBay + main Bolt: mapped all 4 front LEDs, IR, Ethernet link, find button, AVR reset, tuner TS lines | OK |
 | ledblink, ledprobe | eBay Bolt: drove green/yellow/white/red LEDs (aon0 bits 11/13/15/16), verified by eye | OK (first modules that write HW) |
 | bsc | eBay + main Bolt: BSC bases from bcmdriver's coreOffset table; scans of A–D; `e!` reads of the MN88436 measurement registers | OK |
-| bscsniff (+ `tools/bscsniff_decode.py`) | main Bolt (VOX, antenna): passive tuner-bus logging; `busy=1` caught 1898/1920 transfers and decoded the MxL603 frequency | OK |
+| bscsniff (+ `tools/bscsniff_decode.py`) | main Bolt (VOX, antenna): passive tuner-bus logging; decoded the MxL603 frequency. During channel changes it misses 20-45% of the transfers (measured with i2clog) | OK, incomplete |
 | qamtune | eBay Bolt: QAM (64/256), 8-VSB and MxL241 OOB tunes; main Bolt (VOX, antenna): 8-VSB on all 4 tuners | OK |
 | tscap | main Bolt: 4 OTA carriers at once for 10 min, 0 drops, ffprobe-clean; eBay Bolt: 4 x DOCSIS, 4 x 256-QAM and 4 x OTA for 30 min | OK |
 | nxlog (+ `tools/nxlog.py`) | main Bolt (VOX): 4 min at ~1,800 calls/s with channel changes, pause and a recording; 0 records lost; off, rmmod | OK |
@@ -49,8 +49,10 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
   ledprobe allows only {9,15,16} and refuses non-outputs; that check caught a misread IODIR once.
 - **`mod/bsc`**: read-only I2C scanner for BSC A–E (`f040a300` + {0, 0xcf80, 0xd000, 0x100, 0x200}). Bus E = Nexus tuner bus,
   refused unless `e!`.
-- **`mod/bscsniff`**: passive logger of every transfer on a Nexus-owned BSC channel. **Use `busy=1`** (no sleep, CPU1, ≤10 s):
-  sleep mode misses ~98% of transfers. Timing uses ktime.
+- **`mod/bscsniff`**: passive logger of the transfers on a Nexus-owned BSC channel, by polling its registers. `busy=1` (no sleep,
+  CPU1, ≤10 s) catches nearly all of them on a quiet box, but only 72-78% during channel changes on the VOX; sleep mode is lighter
+  and lasts up to 120 s but caught only 55-78% there. Transfers of which only
+  one end was seen are decoded too. Timing uses ktime. To log everything, use `i2clog` (below).
 - **`mod/dbgauth`**: prints DBGDIDR/DBGAUTHSTATUS via cp14/cp15 MRC (read-only).
 
 ### Tuning and TS capture (through TiVo's Nexus driver)
