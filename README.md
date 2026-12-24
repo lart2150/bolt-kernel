@@ -89,8 +89,9 @@ cd bolt-kernel
 ```
 
 `prepare.sh` builds in place inside `stblinux/linux`, so the submodule is dirty
-afterwards (ignored via `.gitmodules`). The prepared tree is tied to the host arch and
-toolchain image that prepared it, and `prepare.sh` cleans it if either changes.
+afterwards (ignored via `.gitmodules`). The prepared tree is tied to the host arch, toolchain
+image, config fragment, patches and symvers that prepared it: `kbuild.sh` refuses to build if any of them changed,
+and re-running `prepare.sh` cleans the tree and prepares it again.
 
 ## Toolchain
 

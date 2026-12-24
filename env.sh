@@ -9,3 +9,10 @@ esac
 IMAGE=${IMAGE:-tivo-kbuild:4.8.3-$UARCH}
 if [ -z "$DOCKER" ]; then docker info >/dev/null 2>&1 && DOCKER=docker || DOCKER="sudo docker"; fi
 KTREE=stblinux/linux
+# Identifies a prepared tree: host arch, toolchain image, and every file that shapes the tree. Run from the repo root.
+# Fails (prints nothing) if the image doesn't exist yet.
+tree_stamp() {
+  local img
+  img=$($DOCKER image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) || return 1
+  echo "$(uname -m) $img $(cat prepare.sh config/bolt_fragment.config patches/*.patch symvers/Module.symvers.device | sha256sum | cut -d' ' -f1)"
+}
