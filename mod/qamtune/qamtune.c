@@ -244,8 +244,12 @@ static ssize_t qt_write(struct file *f, const char __user *ubuf, size_t len, lof
 		mutex_unlock(&qt_mutex);
 		return rc == -EINVAL ? -EINVAL : len;
 	}
-	if (n < 2 || idx >= nfe) { scnprintf(result, sizeof(result), "bad command / index\n"); return -EINVAL; }
 	mutex_lock(&qt_mutex);
+	if (n < 2 || idx >= nfe) {	/* under the lock: another writer may be rebuilding the list */
+		scnprintf(result, sizeof(result), "bad command / index\n");
+		mutex_unlock(&qt_mutex);
+		return -EINVAL;
+	}
 	if (!strcmp(cmd, "tune") && n >= 3 && freq >= 40000000 && freq <= 1010000000) {
 		u32 *s = kzalloc(256, GFP_KERNEL);
 		if (s) {
