@@ -14,6 +14,6 @@ $DOCKER run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e CROSS_COMPILE=$CROSS_C
     -v "$REPO":/kbuild -v "$MODDIR":/mod "$IMAGE" bash -c "
   set -e; cd /kbuild/$KTREE; export ARCH=arm HOME=/tmp
   [ -f Module.symvers ] || cp /kbuild/symvers/Module.symvers.device ./Module.symvers
-  make -j\$(nproc) M=/mod modules $*
-"
+  make -j\$(nproc) M=/mod modules \"\$@\"
+" kbuild "$@"
 echo "built:"; ls -l "$MODDIR"/*.ko 2>/dev/null
