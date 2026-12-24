@@ -27,6 +27,7 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 | bscsniff (+ `tools/bscsniff_decode.py`) | main Bolt (VOX, antenna): passive tuner-bus logging; `busy=1` caught 1898/1920 transfers and decoded the MxL603 frequency | OK |
 | qamtune | eBay Bolt: QAM (64/256), 8-VSB and MxL241 OOB tunes; main Bolt (VOX, antenna): 8-VSB on all 4 tuners | OK |
 | tscap | main Bolt: 4 OTA carriers at once for 10 min, 0 drops, ffprobe-clean; eBay Bolt: 4 x DOCSIS, 4 x 256-QAM and 4 x OTA for 30 min | OK |
+| nxlog (+ `tools/nxlog.py`) | main Bolt (VOX): 4 min at ~1,800 calls/s with channel changes, pause and a recording; 0 records lost; off, rmmod | OK |
 | dbgauth | eBay + main Bolt: ARM debug ID/auth (cp14/cp15 reads); DBGAUTHSTATUS=0xaa on both | OK |
 
 ### Probe modules (ported from mini-kernel)
@@ -70,6 +71,26 @@ stick to the commands documented at the top of each source file.
 sh qamtune.sh /root/qamtune.ko && echo "vsb 2 503000000" > /proc/qamtune      # tuner 2 to RF 19
 sh tscap.sh /root/tscap.ko && echo "start 2 2 60" > /proc/tscap && cat /proc/tscap_live2 > rf19.ts
 ```
+
+### Logging TiVo's own Nexus calls
+
+**`mod/nxlog`** wraps the ioctl handler of `/dev/nexus`, which is how every TiVo program reaches Nexus, and records each call:
+time, process, function, arguments, result, duration. `tools/nxlog.py` adds the names on the PC, from TiVo's own `libnexus.so`
+(1,626 calls). It doesn't see calls made inside the kernel, such as qamtune's and tscap's. Arguments of security, SAGE, key
+slot and HDCP calls are never recorded. Loading it hooks nothing until `on`, and rmmod is refused until `off` succeeds.
+
+```bash
+tools/nxlog.py names /path/to/libnexus.so                      # once
+ssh BOX insmod /root/nxlog.ko
+tools/nxlog.py setup | ssh BOX 'while read -r l; do echo "$l" > /proc/nxlog; done'
+ssh BOX 'for p in /proc/[0-9]*; do echo "${p#/proc/} $(tr "\0" " " < $p/cmdline)"; done' > procs.txt
+ssh BOX 'echo on > /proc/nxlog; cat /proc/nxlog' | tools/nxlog.py decode --procs procs.txt --skip 'GetStatus|GetBuffer'
+ssh BOX 'cat /proc/nxlog_stat' | tools/nxlog.py stat          # busiest calls
+ssh BOX 'echo off > /proc/nxlog && rmmod nxlog'
+```
+
+The log is a 2 MB buffer in RAM (16,384 calls, about 9 s of an idle TiVo without the mutes), so keep a reader attached. `setup --quiet` mutes the
+routine polling too, which leaves about 8 calls/s: 30 minutes or more in the buffer, a few MB per hour on disk.
 
 cifs sometimes logs `CIFS VFS: SMB response too long (65616 bytes)` against a modern Samba. The
 earlier gcc 4.9.2 builds do the same, and data is unaffected.

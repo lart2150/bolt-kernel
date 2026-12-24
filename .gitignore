@@ -14,3 +14,4 @@ Module.symvers
 /mod/usbserial/*.[ch]
 /mod/usbserial_layoutcheck/*.c
 /mod/xpad/*.[ch]
+/tools/nexus_calls.json
