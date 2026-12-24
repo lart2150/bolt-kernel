@@ -25,6 +25,8 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 | ledblink, ledprobe | eBay Bolt: drove green/yellow/white/red LEDs (aon0 bits 11/13/15/16), verified by eye | OK (first modules that write HW) |
 | bsc | eBay + main Bolt: BSC bases from bcmdriver's coreOffset table; scans of A–D; `e!` reads of the MN88436 measurement registers | OK |
 | bscsniff (+ `tools/bscsniff_decode.py`) | main Bolt (VOX, antenna): passive tuner-bus logging; `busy=1` caught 1898/1920 transfers and decoded the MxL603 frequency | OK |
+| qamtune | eBay Bolt: QAM (64/256), 8-VSB and MxL241 OOB tunes; main Bolt (VOX, antenna): 8-VSB on all 4 tuners | OK |
+| tscap | main Bolt: 4 OTA carriers at once for 10 min, 0 drops, ffprobe-clean; eBay Bolt: 4 x DOCSIS, 4 x 256-QAM and 4 x OTA for 30 min | OK |
 | dbgauth | eBay + main Bolt: ARM debug ID/auth (cp14/cp15 reads); DBGAUTHSTATUS=0xaa on both | OK |
 
 ### Probe modules (ported from mini-kernel)
@@ -49,6 +51,25 @@ Built with this toolchain (gcc 4.8.3, x86_64 cross) and loaded on a Bolt:
 - **`mod/bscsniff`**: passive logger of every transfer on a Nexus-owned BSC channel. **Use `busy=1`** (no sleep, CPU1, ≤10 s):
   sleep mode misses ~98% of transfers. Timing uses ktime.
 - **`mod/dbgauth`**: prints DBGDIDR/DBGAUTHSTATUS via cp14/cp15 MRC (read-only).
+
+### Tuning and TS capture (through TiVo's Nexus driver)
+
+Both modules call `bcmdriver.ko`'s own functions. Its symbol names are scrambled (`__SYMnnnnnn`), so load them with their
+`.sh`, which looks the addresses up in `/proc/kallsyms`. The names are for the unified16.2 bcmdriver in Bolt 21.x software;
+the scripts stop if one they need is missing. **A bad argument can hit a Nexus assert, which panics the box**, so
+stick to the commands documented at the top of each source file.
+
+- **`mod/qamtune`**: `/proc/qamtune` tunes the MxL603/MN88436 frontends (`tune <i> <hz> [256|64]`, `vsb <i> <hz>`) and reads
+  their status, plus the MxL241 out-of-band demod (`oob*`). **Never `oobuntune`**: OOB status stays frozen until a reboot.
+- **`mod/tscap`**: captures the transport stream of up to 4 tuners at once. `start <slot> <ib> <secs> [pid..]` on
+  `/proc/tscap`, then read `/proc/tscap_live<slot>`; `/proc/tscap_status` shows rates and drops. Tuner 0/1/2/3 = input band
+  0/1/2/10. The default parser bands (14/13/12/11) are clean. Bands 7 and 15 mix in junk packets that come from tuner 3, so
+  they are refused unless `junkpb=1`. TiVo may retune its live-TV tuner during a long capture.
+
+```bash
+sh qamtune.sh /root/qamtune.ko && echo "vsb 2 503000000" > /proc/qamtune      # tuner 2 to RF 19
+sh tscap.sh /root/tscap.ko && echo "start 2 2 60" > /proc/tscap && cat /proc/tscap_live2 > rf19.ts
+```
 
 cifs sometimes logs `CIFS VFS: SMB response too long (65616 bytes)` against a modern Samba. The
 earlier gcc 4.9.2 builds do the same, and data is unaffected.
